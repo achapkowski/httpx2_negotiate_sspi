@@ -6,7 +6,7 @@ all major platforms through the ``pyspnego`` abstraction layer.
 """
 
 from __future__ import annotations
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Mapping
 import asyncio
 import base64
 import hashlib
@@ -55,6 +55,57 @@ _HASH_REMAP: dict[str, str] = {
     "sha384": "sha384",
     "sha512": "sha512",
 }
+
+# ---------------------------------------------------------------------------
+# SPN host override map
+# ---------------------------------------------------------------------------
+
+_DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
+
+
+def _host_key(raw_host: bytes) -> bytes:
+    """Return the map-key form of an ASCII (IDNA) host.
+
+    :param raw_host: ``httpx2.URL.raw_host`` value.
+    :returns: Lowercased host without one trailing dot.
+    """
+    raw = raw_host.lower()
+    return raw[:-1] if raw.endswith(b".") else raw
+
+
+def _parse_host_key(key: str | httpx2.URL) -> tuple[bytes, int | None]:
+    """Parse a ``host`` map key into ``(raw_host, port)`` with ``httpx2.URL``.
+
+    Accepted forms: ``host``, ``host:port``, ``[v6]``, ``[v6]:port``, a URL
+    with a scheme (``https://host`` means port 443) or an ``httpx2.URL``.
+
+    :param key: Key from the ``host`` mapping.
+    :returns: IDNA-encoded host key and port, or ``None`` for the port when
+        the key has no port and no scheme.
+    :raises ValueError: When the key is malformed.
+    """
+    if isinstance(key, httpx2.URL):
+        url = key
+    else:
+        text = key.strip()
+        if not text:
+            raise ValueError("empty host key")
+        try:
+            url = httpx2.URL(text if "://" in text else "//" + text)
+        except httpx2.InvalidURL as e:
+            raise ValueError("invalid host key {!r}: {}".format(key, e)) from e
+    if not url.raw_host:
+        raise ValueError("host key {!r} has no host".format(key))
+    if url.path not in ("", "/") or url.query or url.userinfo or url.fragment:
+        raise ValueError(
+            "host key {!r} must not have a path, query, fragment or user info".format(key)
+        )
+    port = url.port
+    if port is None and url.scheme:
+        port = _DEFAULT_PORTS.get(url.scheme)
+    if port is not None and not 0 < port < 65536:
+        raise ValueError("invalid port in host key {!r}".format(key))
+    return _host_key(url.raw_host), port
 
 
 def _der_read_length(data: bytes, offset: int) -> tuple[int, int]:
@@ -164,6 +215,7 @@ class HttpNegotiateAuth(httpx2.Auth):
     _credentials: tuple[str, str] | None = None
     _service: str = "HTTP"
     _host: str | None = None
+    _host_map: dict[tuple[bytes, int | None], str] | None = None
     _delegate: bool = False
     _mutual_authentication: bool = True
     _canonicalize_hostname: bool = False
@@ -174,7 +226,7 @@ class HttpNegotiateAuth(httpx2.Auth):
         password: str | None = None,
         domain: str | None = None,
         service: str | None = None,
-        host: str | None = None,
+        host: str | Mapping[str | httpx2.URL, str] | None = None,
         delegate: bool = False,
         mutual_authentication: bool = True,
         canonicalize_hostname: bool = False,
@@ -189,8 +241,12 @@ class HttpNegotiateAuth(httpx2.Auth):
             contains ``\\`` or ``@``.
         :param service: Kerberos service class for the remote SPN. Defaults to
             ``'HTTP'``.
-        :param host: Host name for the SPN. When omitted, each challenged
-            request computes its own SPN host from the request URI.
+        :param host: SPN host override. A ``str`` applies to every request.
+            A mapping of request host to SPN host applies per request; keys
+            may be ``"host"`` or ``"host:port"`` (``"host:port"`` wins) and
+            are matched case-insensitively. Requests with no matching key
+            compute their SPN host from the request URI. When omitted, each
+            challenged request computes its own SPN host.
         :param delegate: Whether the user's credentials may be delegated to the
             server. Enable this only when the remote service is trusted to act on
             the caller's behalf.
@@ -215,7 +271,28 @@ class HttpNegotiateAuth(httpx2.Auth):
 
         self._credentials = None
         self._service = "HTTP"
-        self._host = host
+        self._host = None
+        self._host_map = None
+        if isinstance(host, Mapping):
+            self._host_map = {}
+            for key, spn_host in host.items():
+                if not isinstance(spn_host, str):
+                    raise ValueError(
+                        "SPN host for key {!r} must be a non-empty str".format(key)
+                    )
+                spn_host = spn_host.strip()
+                if not spn_host:
+                    raise ValueError(
+                        "SPN host for key {!r} must be a non-empty str".format(key)
+                    )
+                parsed = _parse_host_key(key)
+                if parsed in self._host_map:
+                    raise ValueError(
+                        "duplicate host key after normalization: {!r}".format(key)
+                    )
+                self._host_map[parsed] = spn_host
+        else:
+            self._host = host
         self._delegate = delegate
         self._mutual_authentication = mutual_authentication
         self._canonicalize_hostname = canonicalize_hostname
@@ -278,6 +355,26 @@ class HttpNegotiateAuth(httpx2.Auth):
         appdata = b"tls-server-end-point:" + digest
         return spnego.channel_bindings.GssChannelBindings(application_data=appdata)
 
+    def _lookup_host_map(self, request: httpx2.Request) -> str | None:
+        """Return the mapped SPN host for this request, if any.
+
+        ``host:port`` keys take priority over ``host`` keys. A URL without an
+        explicit port uses the scheme default (80 or 443).
+
+        :param request: The outgoing request.
+        :returns: The mapped SPN host, or ``None`` when no key matches.
+        """
+        assert self._host_map is not None
+        host = _host_key(request.url.raw_host)
+        port = request.url.port
+        if port is None:
+            port = _DEFAULT_PORTS.get(request.url.scheme)
+        if port is not None:
+            mapped = self._host_map.get((host, port))
+            if mapped is not None:
+                return mapped
+        return self._host_map.get((host, None))
+
     def _resolve_hostname(self, request: httpx2.Request) -> str:
         """Return the SPN host for this request.
 
@@ -286,6 +383,10 @@ class HttpNegotiateAuth(httpx2.Auth):
         """
         if self._host is not None:
             return self._host
+        if self._host_map is not None:
+            mapped = self._lookup_host_map(request)
+            if mapped is not None:
+                return mapped
         host = request.url.host
         if self._canonicalize_hostname:
             try:

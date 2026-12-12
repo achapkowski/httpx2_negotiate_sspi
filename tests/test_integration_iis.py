@@ -53,6 +53,20 @@ class IISIntegrationTests(unittest.TestCase):
             with httpx2.Client(auth=auth, verify=False) as client:
                 client.get(_IIS_URL)
 
+    def test_4_host_as_map_routes_spn(self):
+        """host= as a Mapping with a port-specific key routes the SPN correctly.
+
+        Uses {"localhost:443": "localhost"} so the port-specific lookup path
+        (host, port) is exercised end-to-end against a real IIS auth handshake.
+        """
+        auth = self._make_auth(
+            mutual_authentication=False,
+            host={"localhost:443": "localhost"},
+        )
+        with httpx2.Client(auth=auth, verify=False) as client:
+            response = client.get(_IIS_URL)
+        self.assertEqual(response.status_code, 200)
+
     @unittest.skipUnless(
         _IIS_URL_SHA384,
         "IIS_TEST_URL_SHA384 not set — skipping SHA-384 channel binding test",

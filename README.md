@@ -95,12 +95,30 @@ with httpx2.Client(auth=auth) as client:
     response = client.get("https://intranet.contoso.com")
 ```
 
-Explicit SPN host override:
+Explicit SPN host override — a single string applies to every request:
 
 ```python
 from httpx2_negotiate_sspi import HttpNegotiateAuth
 
 auth = HttpNegotiateAuth(host="adfs.contoso.com")
+```
+
+Per-host SPN override map — route different hosts or ports to different SPNs.
+Keys may be `"host"`, `"host:port"`, or a full URL (`"https://host"`).
+Port-specific keys (`"host:port"`) take priority over host-only keys.
+Requests that match no key compute the SPN from the request URL as normal
+(and `canonicalize_hostname` applies when set):
+
+```python
+from httpx2_negotiate_sspi import HttpNegotiateAuth
+
+auth = HttpNegotiateAuth(
+    host={
+        "app.corp": "spn.corp",           # all ports on app.corp
+        "app.corp:8443": "spn8443.corp",  # port 8443 wins over the above
+    },
+    mutual_authentication=False,
+)
 ```
 
 Enable DNS canonicalization when you need CNAME following:
@@ -140,13 +158,17 @@ SPN and hostname canonicalization
 
 The SPN is constructed as `<service>/<host>`, e.g. `HTTP/server.contoso.com`.
 
-- If `host=` is provided, it is always used as-is.
+- If `host=` is a string, it is always used as-is for every request.
+- If `host=` is a mapping, the request host (and port) is looked up in the map.
+  A `"host:port"` key wins over a `"host"` key for the same host. Keys are
+  matched case-insensitively; trailing dots are stripped. Requests with no
+  matching key fall through to the rules below.
 - If `canonicalize_hostname=False` (the default), `request.url.host` is used
   directly. This is safer: DNS canonicalization follows CNAME records, and an
   attacker who controls DNS can choose the SPN.
 - If `canonicalize_hostname=True`, the host is resolved through
   `socket.getaddrinfo(..., AI_CANONNAME)`. The original host is used as a
-  fallback if DNS fails.
+  fallback if DNS fails. This applies to map misses as well as the no-map case.
 
 Channel binding
 ---------------
@@ -187,7 +209,7 @@ Configuration reference
 | `password`                | str      | None    | Password for explicit credentials                        |
 | `domain`                  | str      | `'.'`   | NT domain (`.` = local account). Prepended to username.  |
 | `service`                 | str      | `'HTTP'`| Kerberos service class for the SPN                       |
-| `host`                    | str      | None    | Explicit SPN host override                               |
+| `host`                    | str \| Mapping | None | SPN host: a string overrides every request; a `{"host": "spn"}` or `{"host:port": "spn"}` mapping overrides per-host/port |
 | `delegate`                | bool     | False   | Enable ISC_REQ_DELEGATE / GS2 delegation                 |
 | `mutual_authentication`   | bool     | **True**| Require the server to prove its identity (**BREAKING**)  |
 | `canonicalize_hostname`   | bool     | **False**| Follow CNAME records via DNS (**BREAKING**)             |
@@ -206,6 +228,10 @@ Troubleshooting
   the transport exposes the peer certificate to `httpx2`.
 - If `canonicalize_hostname=False` (the default) causes SPN mismatches,
   consider setting `host=` explicitly or enabling `canonicalize_hostname=True`.
+- When using a `host=` mapping, keys are matched case-insensitively with
+  trailing dots stripped. Use `"host:port"` keys (or `"https://host"`) when
+  the same hostname has different SPNs on different ports. A request that
+  matches no key falls through to normal SPN resolution.
 
 Documentation and development
 -----------------------------
