@@ -59,3 +59,27 @@ class KerberosIntegrationTests(unittest.TestCase):
         with self.assertRaises(MutualAuthenticationError):
             with httpx2.Client(auth=auth) as client:
                 client.get(_url("bad-token"))
+
+    def test_4_ntlm_fallback_server_rejects_negotiate(self):
+        """Server rejects Negotiate but offers NTLM - ntlm_fallback=True falls back to NTLM."""
+        base = _BASE_URL.rsplit(":", 1)[0]
+        ntlm_port = os.environ.get("KRB_PORT_NTLM_FALLBACK", "8083")
+        url = "{}:{}/".format(base, ntlm_port)
+        ntlm_user = os.environ.get("NTLM_TEST_USER", "")
+        ntlm_pass = os.environ.get("NTLM_TEST_PASS", "")
+        if not ntlm_user or not ntlm_pass:
+            self.skipTest("NTLM_TEST_USER/NTLM_TEST_PASS not set")
+        auth = HttpNegotiateAuth(
+            username=ntlm_user,
+            password=ntlm_pass,
+            mutual_authentication=False,
+            ntlm_fallback=True,
+        )
+        with httpx2.Client(auth=auth) as client:
+            response = client.get(url)
+        self.assertEqual(response.status_code, 200)
+
+    def test_5_ntlm_fallback_no_creds_raises(self):
+        """ntlm_fallback=True, mutual_authentication=True must raise ValueError at init."""
+        with self.assertRaises(ValueError):
+            HttpNegotiateAuth(ntlm_fallback=True, mutual_authentication=True)

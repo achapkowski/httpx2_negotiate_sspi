@@ -144,6 +144,11 @@ class ParseHostKeyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api._parse_host_key("app.corp:0")
 
+    def test_invalid_url_string_raises(self):
+        """A string that httpx2.URL cannot parse raises ValueError."""
+        with self.assertRaises(ValueError):
+            api._parse_host_key("[::1")
+
 
 # ---------------------------------------------------------------------------
 # Host-map construction validation (__init__)
@@ -199,6 +204,25 @@ class HostMapInitTests(unittest.TestCase):
     def test_bad_key_raises_on_construction(self):
         with self.assertRaises(ValueError):
             api.HttpNegotiateAuth(host={"app.corp/bad": "spn.corp"})
+
+    def test_httpx2_url_key_accepted(self):
+        """Mapping[httpx2.URL, str] keys are parsed correctly."""
+        key = httpx2.URL("https://app.corp/")
+        auth = api.HttpNegotiateAuth(
+            host={key: "spn.corp"},
+            mutual_authentication=False,
+        )
+        parsed = api._parse_host_key(key)
+        self.assertEqual(auth._host_map[parsed], "spn.corp")
+
+    def test_mixed_str_and_url_keys_accepted(self):
+        """Mapping with both str and httpx2.URL keys works."""
+        url_key = httpx2.URL("https://app.corp/")
+        auth = api.HttpNegotiateAuth(
+            host={"other.corp": "spn-other.corp", url_key: "spn-app.corp"},
+            mutual_authentication=False,
+        )
+        self.assertEqual(len(auth._host_map), 2)
 
 
 # ---------------------------------------------------------------------------

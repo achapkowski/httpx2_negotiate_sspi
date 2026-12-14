@@ -67,6 +67,27 @@ class IISIntegrationTests(unittest.TestCase):
             response = client.get(_IIS_URL)
         self.assertEqual(response.status_code, 200)
 
+    def test_5_allowed_hosts_matching(self):
+        """allowed_hosts with matching pattern allows auth and returns 200."""
+        auth = self._make_auth(
+            mutual_authentication=False,
+            allowed_hosts=["localhost"],
+        )
+        with httpx2.Client(auth=auth, verify=False) as client:
+            response = client.get(_IIS_URL)
+        self.assertEqual(response.status_code, 200)
+
+    def test_6_allowed_hosts_not_matching(self):
+        """allowed_hosts with non-matching pattern passes request through (no auth)."""
+        auth = self._make_auth(
+            mutual_authentication=False,
+            allowed_hosts=["other.host.example"],
+        )
+        with httpx2.Client(auth=auth, verify=False) as client:
+            response = client.get(_IIS_URL)
+        # No auth attempted, IIS returns 401
+        self.assertEqual(response.status_code, 401)
+
     @unittest.skipUnless(
         _IIS_URL_SHA384,
         "IIS_TEST_URL_SHA384 not set - skipping SHA-384 channel binding test",

@@ -55,6 +55,69 @@ Configuration options
 
       auth = HttpNegotiateAuth(canonicalize_hostname=True)
 
+``allowed_hosts`` *(default: None)*
+   When provided, authentication is only attempted for requests whose URL
+   matches at least one pattern in the list. Requests to non-matching hosts
+   are passed through without any ``Authorization`` header. Must not be empty
+   if provided.
+
+   Accepted pattern forms:
+
+   - ``"*"`` - match every host
+   - ``"*.example.com"`` - any subdomain of example.com (and example.com itself)
+   - ``"host"`` - exact hostname, any port
+   - ``"host:port"`` - exact hostname and a specific port
+   - ``"https://host"`` - hostname on port 443
+
+   Use this when a single auth object is shared across multiple clients and
+   authentication should only be sent to known internal hosts:
+
+   .. code-block:: python
+
+      # Only authenticate to these specific hosts
+      auth = HttpNegotiateAuth(
+          allowed_hosts=["intranet.corp", "*.corp", "api.corp:8443"],
+          mutual_authentication=False,
+      )
+
+``include_port_in_spn`` *(default: False)*
+   When ``True``, appends ``:port`` to the SPN host when the request uses a
+   non-standard port. For example, a request to ``https://app.corp:9443/api``
+   generates SPN ``HTTP/app.corp:9443`` instead of ``HTTP/app.corp``.
+
+   Has no effect when ``host=`` is an explicit string or the mapping provides
+   a match for the request host (those return early before the port suffix is
+   applied).
+
+   .. code-block:: python
+
+      # SPN becomes HTTP/app.corp:9443 for non-standard ports
+      auth = HttpNegotiateAuth(include_port_in_spn=True)
+
+``ntlm_fallback`` *(default: False)*
+   Enables automatic fallback from Kerberos (Negotiate) to NTLM when the
+   server rejects the Negotiate token. Requires ``mutual_authentication=False``
+   because NTLM cannot prove the server's identity.
+
+   Two behaviors are enabled when set to ``True``:
+
+   - **Server-side**: if the server returns 401 with no Negotiate continuation
+     token but with an NTLM challenge, the client automatically retries with
+     NTLM.
+   - **Client-side (Linux/macOS)**: when no explicit credentials are provided,
+     uses pyspnego's NegotiateProxy (``use_negotiate``) which tries GSSAPI
+     then Python NTLM.
+
+   .. code-block:: python
+
+      # Fall back from Kerberos to NTLM if the server rejects the Negotiate token
+      auth = HttpNegotiateAuth(
+          username="svc-account",
+          password="hunter2",
+          ntlm_fallback=True,
+          mutual_authentication=False,
+      )
+
 Security: always use HTTPS
 --------------------------
 
@@ -149,3 +212,47 @@ Failure modes
   :exc:`httpx2.HTTPError` is raised with a hint about the missing dependency.
 - If the server returns an invalid challenge sequence,
   :exc:`httpx2.HTTPError` is raised.
+
+Configuration reference
+-----------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 12 60
+
+   * - Parameter
+     - Default
+     - Description
+   * - ``username``
+     - ``None``
+     - Explicit username. Must be paired with ``password``.
+   * - ``password``
+     - ``None``
+     - Explicit password. Must be paired with ``username``.
+   * - ``domain``
+     - ``"."``
+     - NT domain for explicit credentials.
+   * - ``service``
+     - ``"HTTP"``
+     - Kerberos service class used to build the SPN.
+   * - ``host``
+     - ``None``
+     - SPN host override. Accepts a string or a ``{"host": "spn-host"}`` mapping.
+   * - ``delegate``
+     - ``False``
+     - Enable credential delegation (double-hop scenarios).
+   * - ``mutual_authentication``
+     - ``True``
+     - Require the server to prove its identity. Set to ``False`` for NTLM endpoints.
+   * - ``canonicalize_hostname``
+     - ``False``
+     - Resolve SPN hostname through DNS to follow CNAME records.
+   * - ``allowed_hosts``
+     - ``None``
+     - Restrict authentication to a list of host patterns. Requests to other hosts are passed through unchanged.
+   * - ``include_port_in_spn``
+     - ``False``
+     - Append ``:port`` to the SPN host for non-standard ports.
+   * - ``ntlm_fallback``
+     - ``False``
+     - Fall back from Kerberos to NTLM when the server rejects the Negotiate token. Requires ``mutual_authentication=False``.
