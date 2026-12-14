@@ -42,8 +42,8 @@ Installation
 ``pyspnego[kerberos]`` is installed automatically on Linux and macOS via a
 platform marker. No extra is needed.
 
-Quick start — single sign-on
------------------------------
+Quick start: single sign-on
+---------------------------
 
 On Windows, the current logon session is used automatically. On Linux/macOS,
 obtain a Kerberos ticket first:
@@ -63,8 +63,8 @@ Then use the auth object with any ``httpx2`` client:
        response = client.get("https://iis.contoso.com")
        response.raise_for_status()
 
-Quick start — explicit credentials (NTLM)
------------------------------------------
+Quick start: explicit credentials (NTLM)
+----------------------------------------
 
 NTLM cannot prove the server's identity, so set ``mutual_authentication=False``
 when you know the endpoint only supports NTLM:

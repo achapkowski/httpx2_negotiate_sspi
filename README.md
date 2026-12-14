@@ -51,7 +51,7 @@ kinit user@DOMAIN.COM
 Quick start
 -----------
 
-Default use — single sign-on with the logged-in account:
+Default use - single sign-on with the logged-in account:
 
 ```python
 import httpx2
@@ -78,7 +78,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-NTLM with explicit credentials — set ``mutual_authentication=False`` because
+NTLM with explicit credentials - set ``mutual_authentication=False`` because
 NTLM cannot prove the server's identity:
 
 ```python
@@ -95,27 +95,23 @@ with httpx2.Client(auth=auth) as client:
     response = client.get("https://intranet.contoso.com")
 ```
 
-Explicit SPN host override — a single string applies to every request:
+SPN host override - pass a string to use one host for every request, or a
+mapping to route different hostnames and ports to different SPNs:
 
 ```python
 from httpx2_negotiate_sspi import HttpNegotiateAuth
 
+# String: same SPN host for every request
 auth = HttpNegotiateAuth(host="adfs.contoso.com")
-```
 
-Per-host SPN override map — route different hosts or ports to different SPNs.
-Keys may be `"host"`, `"host:port"`, or a full URL (`"https://host"`).
-Port-specific keys (`"host:port"`) take priority over host-only keys.
-Requests that match no key compute the SPN from the request URL as normal
-(and `canonicalize_hostname` applies when set):
-
-```python
-from httpx2_negotiate_sspi import HttpNegotiateAuth
-
+# Mapping: different SPN hosts per hostname or port.
+# Keys can be "host", "host:port", or "https://host" (implies port 443).
+# A "host:port" key wins over a plain "host" key for the same hostname.
+# Requests with no matching key fall back to the request URL host.
 auth = HttpNegotiateAuth(
     host={
-        "app.corp": "spn.corp",           # all ports on app.corp
-        "app.corp:8443": "spn8443.corp",  # port 8443 wins over the above
+        "app.corp": "spn.corp",           # matches all ports on app.corp
+        "app.corp:8443": "spn8443.corp",  # port 8443 wins over the line above
     },
     mutual_authentication=False,
 )
@@ -145,7 +141,7 @@ By default, `mutual_authentication=True`. The auth flow raises
 does not send a valid final authentication token.
 
 **NTLM cannot prove the server's identity.** When a server advertises only
-NTLM, `MutualAuthenticationError` is raised at scheme selection — before any
+NTLM, `MutualAuthenticationError` is raised at scheme selection, before any
 credential token is generated or sent. Set `mutual_authentication=False` when
 you know the endpoint only supports NTLM and you accept this limitation:
 

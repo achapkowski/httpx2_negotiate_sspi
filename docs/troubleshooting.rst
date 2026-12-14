@@ -1,8 +1,8 @@
 Troubleshooting
 ===============
 
-401 Unauthorized — authentication not attempted
-------------------------------------------------
+401 Unauthorized: authentication not attempted
+----------------------------------------------
 
 The auth flow only retries for ``Negotiate`` or ``NTLM`` schemes. Confirm the
 server is advertising one of those in the ``WWW-Authenticate`` response header.
@@ -54,8 +54,8 @@ Options:
 
       auth = HttpNegotiateAuth(canonicalize_hostname=True)
 
-Linux/macOS — no Kerberos ticket
----------------------------------
+Linux/macOS: no Kerberos ticket
+--------------------------------
 
 Obtain a ticket before making requests:
 
@@ -67,8 +67,8 @@ Obtain a ticket before making requests:
 If ``klist`` shows no tickets, authentication will fail even if credentials
 are correct.
 
-Linux/macOS — GSSAPI library not found
----------------------------------------
+Linux/macOS: GSSAPI library not found
+--------------------------------------
 
 System Kerberos libraries must be installed before ``pip install``:
 

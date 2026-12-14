@@ -25,7 +25,7 @@ _logger = logging.getLogger(__name__)
 _MAX_HANDSHAKE_ROUNDS = 5
 
 # ---------------------------------------------------------------------------
-# RFC 5929 §4.1 — channel-binding hash selection
+# RFC 5929 §4.1 - channel-binding hash selection
 # ---------------------------------------------------------------------------
 
 # signatureAlgorithm OID -> hashlib name
@@ -133,7 +133,7 @@ def _der_signature_oid(der: bytes) -> str | None:
         if der[0] != 0x30:
             return None
         _, offset = _der_read_length(der, 1)
-        # tbsCertificate (first child SEQUENCE) — skip it
+        # tbsCertificate (first child SEQUENCE) - skip it
         if der[offset] != 0x30:
             return None
         tbs_len, tbs_start = _der_read_length(der, offset + 1)

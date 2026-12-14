@@ -128,7 +128,7 @@ def _run_multi_leg(auth, challenge_bytes=b"challenge", final_token=None,
 
 
 class MutualAuthSingleLegTests(unittest.TestCase):
-    """Tests 1–4: single-leg flow (Kerberos-like)."""
+    """Tests 1-4: single-leg flow (Kerberos-like)."""
 
     def setUp(self):
         self.patch = _make_fake_client(self)
@@ -174,7 +174,7 @@ class MutualAuthSingleLegTests(unittest.TestCase):
 
 
 class MutualAuthMultiLegTests(unittest.TestCase):
-    """Tests 5–6: multi-leg flow (NTLM-like)."""
+    """Tests 5-6: multi-leg flow (NTLM-like)."""
 
     def setUp(self):
         self.patch = _make_fake_client(self)
@@ -192,7 +192,7 @@ class MutualAuthMultiLegTests(unittest.TestCase):
         with self.assertRaises(api.MutualAuthenticationError) as exc_ctx:
             flow.send(_make_401(first, "NTLM"))
         self.assertIn("ntlm", str(exc_ctx.exception).lower())
-        # spnego.client must not have been called — no credentials were sent
+        # spnego.client must not have been called; no credentials were sent
         self.assertEqual(self.contexts, [])
 
     def test_5_multi_leg_negotiate_no_final_token_raises(self):
@@ -288,7 +288,7 @@ class MutualAuthMultiLegTests(unittest.TestCase):
 
 
 class CredentialAndHostnameTests(unittest.TestCase):
-    """Tests 7–9: credential passing and hostname canonicalization."""
+    """Tests 7-9: credential passing and hostname canonicalization."""
 
     def setUp(self):
         self.patch = _make_fake_client(self)

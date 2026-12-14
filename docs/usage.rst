@@ -22,8 +22,12 @@ Configuration options
    Kerberos service class used to build the SPN. Defaults to ``"HTTP"``.
 
 ``host``
-   Explicit SPN host override. When provided it is always used as-is and DNS
-   canonicalization is skipped regardless of ``canonicalize_hostname``.
+   The SPN host to use. Pass a string to use the same host for every request.
+   Pass a ``{"host": "spn-host"}`` or ``{"host:port": "spn-host"}`` mapping to
+   override per-host or per-port. Requests with no matching key fall back to
+   ``request.url.host`` (and ``canonicalize_hostname`` applies). When a string
+   is given, DNS canonicalization is skipped regardless of
+   ``canonicalize_hostname``.
 
 ``delegate``
    Enables credential delegation (``ISC_REQ_DELEGATE`` / GS2 delegation).
@@ -51,8 +55,8 @@ Configuration options
 
       auth = HttpNegotiateAuth(canonicalize_hostname=True)
 
-Security — always use HTTPS
----------------------------
+Security: always use HTTPS
+--------------------------
 
 HTTP Negotiate authenticates only the initial handshake. It does not protect
 the content of subsequent requests or responses. On plain HTTP there is also no
@@ -72,10 +76,10 @@ If either check fails, :exc:`~httpx2_negotiate_sspi.MutualAuthenticationError`
 is raised. This is a subclass of :exc:`httpx2.HTTPError`.
 
 When the server advertises only ``NTLM``, the library raises
-:exc:`~httpx2_negotiate_sspi.MutualAuthenticationError` at scheme selection —
+:exc:`~httpx2_negotiate_sspi.MutualAuthenticationError` at scheme selection,
 before ``spnego.client`` is called and before any credential token is
-generated or sent. This is a fail-secure guarantee: a malicious server
-advertising only NTLM cannot obtain the user's credential-derived response.
+generated or sent. This means a malicious server advertising only NTLM cannot
+obtain the user's credential-derived response.
 
 Set ``mutual_authentication=False`` for NTLM-only endpoints where you accept
 this limitation:
@@ -96,10 +100,18 @@ The SPN is constructed as ``<service>/<host>``, e.g. ``HTTP/server.contoso.com``
 
    from httpx2_negotiate_sspi import HttpNegotiateAuth
 
-   # Explicit SPN host override
+   # String: use the same SPN host for every request
    auth = HttpNegotiateAuth(host="adfs.contoso.com")
 
-   # Enable CNAME following
+   # Mapping: different SPN hosts per hostname or port
+   auth = HttpNegotiateAuth(
+       host={
+           "app.corp": "spn.corp",
+           "app.corp:8443": "spn8443.corp",
+       }
+   )
+
+   # Follow CNAME records (applies when host= is not set or the map has no match)
    auth = HttpNegotiateAuth(canonicalize_hostname=True)
 
 Channel binding and Extended Protection

@@ -19,7 +19,7 @@ _TEST_USER = os.environ.get("TEST_USER", "")
 _TEST_PASSWORD = os.environ.get("TEST_PASSWORD", "")
 
 
-@unittest.skipUnless(_IIS_URL, "IIS_TEST_URL not set — skipping IIS integration tests")
+@unittest.skipUnless(_IIS_URL, "IIS_TEST_URL not set - skipping IIS integration tests")
 class IISIntegrationTests(unittest.TestCase):
     """NTLM + channel-binding tests against a real IIS server.
 
@@ -69,7 +69,7 @@ class IISIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(
         _IIS_URL_SHA384,
-        "IIS_TEST_URL_SHA384 not set — skipping SHA-384 channel binding test",
+        "IIS_TEST_URL_SHA384 not set - skipping SHA-384 channel binding test",
     )
     def test_3_sha384_site_mutual_auth_false(self):
         """SHA-384 certificate site with mutual_auth=False → 200.

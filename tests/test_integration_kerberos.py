@@ -30,7 +30,7 @@ def _url(mode: str) -> str:
 
 
 @unittest.skipUnless(
-    _BASE_URL, "KRB_TEST_URL not set — skipping Kerberos integration tests"
+    _BASE_URL, "KRB_TEST_URL not set - skipping Kerberos integration tests"
 )
 class KerberosIntegrationTests(unittest.TestCase):
     """Real Kerberos tests against the integration server.
