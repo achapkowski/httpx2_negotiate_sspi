@@ -187,15 +187,27 @@ class MakeContextNtlmFallbackTests(unittest.TestCase):
             ctx = self._run_to_context(auth, scheme="Negotiate")
         self.assertEqual(ctx.create_kwargs["protocol"], "kerberos")
 
-    def test_ntlm_fallback_with_credentials_uses_no_special_option(self):
-        """ntlm_fallback=True but explicit credentials given → NegotiateOptions(0)."""
+    def test_credentials_no_fallback_non_windows_uses_kerberos(self):
+        """Explicit credentials, ntlm_fallback=False, non-Windows → plain Kerberos
+        (NegotiateOptions(0), protocol='kerberos')."""
+        auth = api.HttpNegotiateAuth(username="user", password="pass",
+                                     mutual_authentication=False)
+        with mock.patch.object(api.sys, "platform", "linux"):
+            ctx = self._run_to_context(auth, scheme="Negotiate")
+        self.assertEqual(ctx.create_kwargs["options"], spnego.NegotiateOptions(0))
+        self.assertEqual(ctx.create_kwargs["protocol"], "kerberos")
+
+    def test_ntlm_fallback_with_credentials_uses_use_negotiate_option(self):
+        """ntlm_fallback=True with explicit credentials on Linux → use_negotiate so
+        pyspnego tries Kerberos with those credentials and falls back to NTLM if the
+        principal does not exist in the KDC."""
         auth = api.HttpNegotiateAuth(
             username="user", password="pass",
             ntlm_fallback=True, mutual_authentication=False
         )
         with mock.patch.object(api.sys, "platform", "linux"):
             ctx = self._run_to_context(auth, scheme="Negotiate")
-        self.assertEqual(ctx.create_kwargs["options"], spnego.NegotiateOptions(0))
+        self.assertEqual(ctx.create_kwargs["options"], spnego.NegotiateOptions.use_negotiate)
 
     def test_credentials_with_ntlm_scheme_uses_ntlm_protocol(self):
         """Explicit credentials + NTLM scheme → protocol='ntlm' (force_ntlm path)."""
