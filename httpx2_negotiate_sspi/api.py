@@ -205,7 +205,7 @@ def _parse_allowed_pattern(pattern: str | httpx2.URL) -> _AllowedPattern:
 
     Accepted forms:
     - ``*`` - match every host
-    - ``*.example.com`` - any subdomain of example.com
+    - ``*.example.com`` - any subdomain of example.com (no port, path, or query)
     - ``host`` - exact hostname, any port
     - ``host:port`` - exact hostname and port
     - ``https://host`` - hostname on port 443
@@ -232,6 +232,17 @@ def _parse_allowed_pattern(pattern: str | httpx2.URL) -> _AllowedPattern:
             if not url.raw_host:
                 raise ValueError(
                     "invalid allowed_hosts pattern {!r}: no host".format(pattern)
+                )
+            if (
+                url.port is not None
+                or url.path not in ("", "/")
+                or url.query
+                or url.userinfo
+                or url.fragment
+            ):
+                raise ValueError(
+                    "wildcard allowed_hosts pattern {!r} must be '*.domain' with "
+                    "no port, path, query, or user info".format(pattern)
                 )
             return (_host_key(url.raw_host), None, True)
     host_key, port = _parse_host_key(pattern)
@@ -711,6 +722,14 @@ class HttpNegotiateAuth(httpx2.Auth):
 
         response2 = yield request
 
+        if self._allowed_hosts is not None and not _host_allowed(
+            response2.request, self._allowed_hosts
+        ):
+            raise httpx2.HTTPError(
+                "Authentication handshake redirected to host {!r} which is not "
+                "in allowed_hosts".format(response2.request.url.host)
+            )
+
         # Multi-leg handshake (e.g. NTLM: initial -> challenge -> response)
         rounds = 1
         while response2.status_code == 401 and not ctx.complete:
@@ -762,6 +781,14 @@ class HttpNegotiateAuth(httpx2.Auth):
             response2 = yield request
             rounds += 1
 
+            if self._allowed_hosts is not None and not _host_allowed(
+                response2.request, self._allowed_hosts
+            ):
+                raise httpx2.HTTPError(
+                    "Authentication handshake redirected to host {!r} which is not "
+                    "in allowed_hosts".format(response2.request.url.host)
+                )
+
         # First non-401 response: finalize auth context
         if response2.status_code != 401:
             self._finalize_mutual_auth(response2, scheme, ctx)
@@ -803,6 +830,14 @@ class HttpNegotiateAuth(httpx2.Auth):
         response = yield request
 
         if response.status_code != 401:
+            return
+
+        # If httpx2 followed a redirect, response.request reflects the final
+        # URL.  Re-check allowed_hosts so credentials are not sent to a host
+        # the caller did not authorise.
+        if self._allowed_hosts is not None and not _host_allowed(
+            response.request, self._allowed_hosts
+        ):
             return
 
         for scheme in (_AuthScheme.NEGOTIATE, _AuthScheme.NTLM):

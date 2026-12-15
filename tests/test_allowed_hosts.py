@@ -153,6 +153,21 @@ class ParseAllowedPatternTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api._parse_allowed_pattern("*.[::1")
 
+    def test_wildcard_with_port_raises(self):
+        """'*.example.com:8443' must raise — port would be silently dropped."""
+        with self.assertRaises(ValueError):
+            api._parse_allowed_pattern("*.example.com:8443")
+
+    def test_wildcard_with_path_raises(self):
+        """'*.example.com/path' must raise — path would be silently dropped."""
+        with self.assertRaises(ValueError):
+            api._parse_allowed_pattern("*.example.com/path")
+
+    def test_wildcard_with_query_raises(self):
+        """'*.example.com?q=1' must raise — query would be silently dropped."""
+        with self.assertRaises(ValueError):
+            api._parse_allowed_pattern("*.example.com?q=1")
+
 
 # ---------------------------------------------------------------------------
 # _host_allowed
@@ -379,3 +394,76 @@ class AllowedHostsAuthFlowTests(unittest.TestCase):
         with self.assertRaises(StopIteration):
             flow.send(_make_200(sent))
         self.assertEqual(self.contexts, [])
+
+    # --- Redirect bypass prevention ---
+
+    def test_redirect_before_auth_to_non_allowed_host_blocked(self):
+        """When httpx2 follows a redirect during the initial unauthenticated
+        request and the redirect target is not in allowed_hosts, the auth flow
+        returns without issuing any credentials."""
+        auth = api.HttpNegotiateAuth(
+            allowed_hosts=["allowed.example.com"],
+            mutual_authentication=False,
+        )
+        request = httpx2.Request("GET", "https://allowed.example.com/")
+        flow = auth.auth_flow(request)
+        next(flow)
+        # Simulate httpx2 following a redirect to evil.com before returning
+        # the 401 to our auth flow.
+        evil_req = httpx2.Request("GET", "https://evil.com/")
+        redirected_401 = httpx2.Response(
+            401, headers={"WWW-Authenticate": "Negotiate"}, request=evil_req
+        )
+        with self.assertRaises(StopIteration):
+            flow.send(redirected_401)
+        self.assertEqual(self.contexts, [])
+
+    def test_redirect_during_first_auth_leg_raises(self):
+        """When the first auth leg (Authorization header sent) is redirected to
+        a non-allowed host, HTTPError is raised to prevent credential exposure."""
+        auth = api.HttpNegotiateAuth(
+            allowed_hosts=["allowed.example.com"],
+            mutual_authentication=False,
+        )
+        request = httpx2.Request("GET", "https://allowed.example.com/")
+        flow = auth.auth_flow(request)
+        first_request = next(flow)
+        # Initial 401 from allowed host passes the redirect check.
+        flow.send(_make_401(first_request))  # yields auth'd request
+        # Response to auth'd request comes from evil.com (simulates redirect).
+        evil_req = httpx2.Request("GET", "https://evil.com/")
+        evil_401 = httpx2.Response(
+            401, headers={"WWW-Authenticate": "Negotiate"}, request=evil_req
+        )
+        with self.assertRaises(httpx2.HTTPError) as exc_ctx:
+            flow.send(evil_401)
+        self.assertIn("allowed_hosts", str(exc_ctx.exception))
+
+    def test_redirect_during_multi_leg_handshake_raises(self):
+        """When a later leg of a multi-round handshake is redirected to a
+        non-allowed host, HTTPError is raised."""
+        auth = api.HttpNegotiateAuth(
+            allowed_hosts=["allowed.example.com"],
+            mutual_authentication=False,
+        )
+        request = httpx2.Request("GET", "https://allowed.example.com/")
+        flow = auth.auth_flow(request)
+        first_request = next(flow)
+        # Initial 401 and first auth leg from allowed host.
+        flow.send(_make_401(first_request))  # yields auth'd request
+        # Challenge response from allowed host — enters the multi-leg loop.
+        challenge_b64 = base64.b64encode(b"challenge").decode()
+        challenge_401 = httpx2.Response(
+            401,
+            headers={"WWW-Authenticate": "Negotiate " + challenge_b64},
+            request=first_request,
+        )
+        flow.send(challenge_401)  # yields auth'd request with response token
+        # Second auth leg redirected to evil.com.
+        evil_req = httpx2.Request("GET", "https://evil.com/")
+        evil_401 = httpx2.Response(
+            401, headers={"WWW-Authenticate": "Negotiate"}, request=evil_req
+        )
+        with self.assertRaises(httpx2.HTTPError) as exc_ctx:
+            flow.send(evil_401)
+        self.assertIn("allowed_hosts", str(exc_ctx.exception))
