@@ -51,7 +51,7 @@ kinit user@DOMAIN.COM
 Quick start
 -----------
 
-Default use — single sign-on with the logged-in account:
+Default use - single sign-on with the logged-in account:
 
 ```python
 import httpx2
@@ -78,7 +78,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-NTLM with explicit credentials — set ``mutual_authentication=False`` because
+NTLM with explicit credentials - set ``mutual_authentication=False`` because
 NTLM cannot prove the server's identity:
 
 ```python
@@ -95,12 +95,26 @@ with httpx2.Client(auth=auth) as client:
     response = client.get("https://intranet.contoso.com")
 ```
 
-Explicit SPN host override:
+SPN host override - pass a string to use one host for every request, or a
+mapping to route different hostnames and ports to different SPNs:
 
 ```python
 from httpx2_negotiate_sspi import HttpNegotiateAuth
 
+# String: same SPN host for every request
 auth = HttpNegotiateAuth(host="adfs.contoso.com")
+
+# Mapping: different SPN hosts per hostname or port.
+# Keys can be "host", "host:port", or "https://host" (implies port 443).
+# A "host:port" key wins over a plain "host" key for the same hostname.
+# Requests with no matching key fall back to the request URL host.
+auth = HttpNegotiateAuth(
+    host={
+        "app.corp": "spn.corp",           # matches all ports on app.corp
+        "app.corp:8443": "spn8443.corp",  # port 8443 wins over the line above
+    },
+    mutual_authentication=False,
+)
 ```
 
 Enable DNS canonicalization when you need CNAME following:
@@ -127,7 +141,7 @@ By default, `mutual_authentication=True`. The auth flow raises
 does not send a valid final authentication token.
 
 **NTLM cannot prove the server's identity.** When a server advertises only
-NTLM, `MutualAuthenticationError` is raised at scheme selection — before any
+NTLM, `MutualAuthenticationError` is raised at scheme selection, before any
 credential token is generated or sent. Set `mutual_authentication=False` when
 you know the endpoint only supports NTLM and you accept this limitation:
 
@@ -140,13 +154,17 @@ SPN and hostname canonicalization
 
 The SPN is constructed as `<service>/<host>`, e.g. `HTTP/server.contoso.com`.
 
-- If `host=` is provided, it is always used as-is.
+- If `host=` is a string, it is always used as-is for every request.
+- If `host=` is a mapping, the request host (and port) is looked up in the map.
+  A `"host:port"` key wins over a `"host"` key for the same host. Keys are
+  matched case-insensitively; trailing dots are stripped. Requests with no
+  matching key fall through to the rules below.
 - If `canonicalize_hostname=False` (the default), `request.url.host` is used
   directly. This is safer: DNS canonicalization follows CNAME records, and an
   attacker who controls DNS can choose the SPN.
 - If `canonicalize_hostname=True`, the host is resolved through
   `socket.getaddrinfo(..., AI_CANONNAME)`. The original host is used as a
-  fallback if DNS fails.
+  fallback if DNS fails. This applies to map misses as well as the no-map case.
 
 Channel binding
 ---------------
@@ -187,7 +205,7 @@ Configuration reference
 | `password`                | str      | None    | Password for explicit credentials                        |
 | `domain`                  | str      | `'.'`   | NT domain (`.` = local account). Prepended to username.  |
 | `service`                 | str      | `'HTTP'`| Kerberos service class for the SPN                       |
-| `host`                    | str      | None    | Explicit SPN host override                               |
+| `host`                    | str \| Mapping | None | SPN host: a string overrides every request; a `{"host": "spn"}` or `{"host:port": "spn"}` mapping overrides per-host/port |
 | `delegate`                | bool     | False   | Enable ISC_REQ_DELEGATE / GS2 delegation                 |
 | `mutual_authentication`   | bool     | **True**| Require the server to prove its identity (**BREAKING**)  |
 | `canonicalize_hostname`   | bool     | **False**| Follow CNAME records via DNS (**BREAKING**)             |
@@ -206,6 +224,10 @@ Troubleshooting
   the transport exposes the peer certificate to `httpx2`.
 - If `canonicalize_hostname=False` (the default) causes SPN mismatches,
   consider setting `host=` explicitly or enabling `canonicalize_hostname=True`.
+- When using a `host=` mapping, keys are matched case-insensitively with
+  trailing dots stripped. Use `"host:port"` keys (or `"https://host"`) when
+  the same hostname has different SPNs on different ports. A request that
+  matches no key falls through to normal SPN resolution.
 
 Documentation and development
 -----------------------------

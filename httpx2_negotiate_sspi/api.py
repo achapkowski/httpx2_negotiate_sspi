@@ -6,9 +6,10 @@ all major platforms through the ``pyspnego`` abstraction layer.
 """
 
 from __future__ import annotations
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Iterable, Mapping
 import asyncio
 import base64
+import enum
 import hashlib
 import logging
 import socket
@@ -25,7 +26,7 @@ _logger = logging.getLogger(__name__)
 _MAX_HANDSHAKE_ROUNDS = 5
 
 # ---------------------------------------------------------------------------
-# RFC 5929 §4.1 — channel-binding hash selection
+# RFC 5929 §4.1 - channel-binding hash selection
 # ---------------------------------------------------------------------------
 
 # signatureAlgorithm OID -> hashlib name
@@ -56,6 +57,73 @@ _HASH_REMAP: dict[str, str] = {
     "sha512": "sha512",
 }
 
+# ---------------------------------------------------------------------------
+# Auth scheme and protocol enums
+# ---------------------------------------------------------------------------
+
+
+class _AuthScheme(enum.StrEnum):
+    NEGOTIATE = "Negotiate"
+    NTLM = "NTLM"
+
+
+class _SpnegoProtocol(enum.StrEnum):
+    NEGOTIATE = "negotiate"
+    KERBEROS = "kerberos"
+    NTLM = "ntlm"
+
+
+# ---------------------------------------------------------------------------
+# SPN host override map
+# ---------------------------------------------------------------------------
+
+_DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
+
+
+def _host_key(raw_host: bytes) -> bytes:
+    """Return the map-key form of an ASCII (IDNA) host.
+
+    :param raw_host: ``httpx2.URL.raw_host`` value.
+    :returns: Lowercased host without one trailing dot.
+    """
+    raw = raw_host.lower()
+    return raw[:-1] if raw.endswith(b".") else raw
+
+
+def _parse_host_key(key: str | httpx2.URL) -> tuple[bytes, int | None]:
+    """Parse a ``host`` map key into ``(raw_host, port)`` with ``httpx2.URL``.
+
+    Accepted forms: ``host``, ``host:port``, ``[v6]``, ``[v6]:port``, a URL
+    with a scheme (``https://host`` means port 443) or an ``httpx2.URL``.
+
+    :param key: Key from the ``host`` mapping.
+    :returns: IDNA-encoded host key and port, or ``None`` for the port when
+        the key has no port and no scheme.
+    :raises ValueError: When the key is malformed.
+    """
+    if isinstance(key, httpx2.URL):
+        url = key
+    else:
+        text = key.strip()
+        if not text:
+            raise ValueError("empty host key")
+        try:
+            url = httpx2.URL(text if "://" in text else "//" + text)
+        except httpx2.InvalidURL as e:
+            raise ValueError("invalid host key {!r}: {}".format(key, e)) from e
+    if not url.raw_host:
+        raise ValueError("host key {!r} has no host".format(key))
+    if url.path not in ("", "/") or url.query or url.userinfo or url.fragment:
+        raise ValueError(
+            "host key {!r} must not have a path, query, fragment or user info".format(key)
+        )
+    port = url.port
+    if port is None and url.scheme:
+        port = _DEFAULT_PORTS.get(url.scheme)
+    if port is not None and not 0 < port < 65536:
+        raise ValueError("invalid port in host key {!r}".format(key))
+    return _host_key(url.raw_host), port
+
 
 def _der_read_length(data: bytes, offset: int) -> tuple[int, int]:
     """Read a DER-encoded length field.
@@ -82,7 +150,7 @@ def _der_signature_oid(der: bytes) -> str | None:
         if der[0] != 0x30:
             return None
         _, offset = _der_read_length(der, 1)
-        # tbsCertificate (first child SEQUENCE) — skip it
+        # tbsCertificate (first child SEQUENCE) - skip it
         if der[offset] != 0x30:
             return None
         tbs_len, tbs_start = _der_read_length(der, offset + 1)
@@ -125,6 +193,88 @@ def _cert_hash_name(der: bytes) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Allowed-hosts patterns
+# ---------------------------------------------------------------------------
+
+# (host_key_bytes | None, port | None, is_wildcard_suffix)
+_AllowedPattern = tuple[bytes | None, int | None, bool]
+
+
+def _parse_allowed_pattern(pattern: str | httpx2.URL) -> _AllowedPattern:
+    """Parse one ``allowed_hosts`` entry into a normalized triple.
+
+    Accepted forms:
+    - ``*`` - match every host
+    - ``*.example.com`` - any subdomain of example.com (no port, path, or query)
+    - ``host`` - exact hostname, any port
+    - ``host:port`` - exact hostname and port
+    - ``https://host`` - hostname on port 443
+    - :class:`httpx2.URL` - parsed as host and optional port
+
+    :param pattern: A pattern string or URL.
+    :returns: ``(host_key, port, is_wildcard)`` triple where ``host_key`` is
+        ``None`` for ``"*"`` and ``is_wildcard`` is ``True`` for ``"*."``
+        prefix patterns.
+    :raises ValueError: When the pattern is malformed.
+    """
+    if isinstance(pattern, str):
+        text = pattern.strip()
+        if text == "*":
+            return (None, None, False)
+        if text.startswith("*."):
+            domain = text[2:]
+            try:
+                url = httpx2.URL("//" + domain)
+            except httpx2.InvalidURL as e:
+                raise ValueError(
+                    "invalid allowed_hosts pattern {!r}: {}".format(pattern, e)
+                ) from e
+            if not url.raw_host:
+                raise ValueError(
+                    "invalid allowed_hosts pattern {!r}: no host".format(pattern)
+                )
+            if (
+                url.port is not None
+                or url.path not in ("", "/")
+                or url.query
+                or url.userinfo
+                or url.fragment
+            ):
+                raise ValueError(
+                    "wildcard allowed_hosts pattern {!r} must be '*.domain' with "
+                    "no port, path, query, or user info".format(pattern)
+                )
+            return (_host_key(url.raw_host), None, True)
+    host_key, port = _parse_host_key(pattern)
+    return (host_key, port, False)
+
+
+def _host_allowed(
+    request: httpx2.Request, patterns: list[_AllowedPattern]
+) -> bool:
+    """Return ``True`` if the request URL matches at least one allowed pattern.
+
+    :param request: The outgoing request.
+    :param patterns: Parsed patterns from :func:`_parse_allowed_pattern`.
+    :returns: ``True`` when the request host (and port, if the pattern
+        specifies one) matches any pattern.
+    """
+    req_host = _host_key(request.url.raw_host)
+    req_port = request.url.port
+    if req_port is None:
+        req_port = _DEFAULT_PORTS.get(request.url.scheme)
+    for host_key, port, is_wildcard in patterns:
+        if host_key is None:
+            return True
+        if is_wildcard:
+            if req_host == host_key or req_host.endswith(b"." + host_key):
+                return True
+        elif req_host == host_key and (port is None or port == req_port):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -164,9 +314,13 @@ class HttpNegotiateAuth(httpx2.Auth):
     _credentials: tuple[str, str] | None = None
     _service: str = "HTTP"
     _host: str | None = None
+    _host_map: dict[tuple[bytes, int | None], str] | None = None
     _delegate: bool = False
     _mutual_authentication: bool = True
     _canonicalize_hostname: bool = False
+    _allowed_hosts: list[_AllowedPattern] | None = None
+    _include_port_in_spn: bool = False
+    _ntlm_fallback: bool = False
 
     def __init__(
         self,
@@ -174,10 +328,19 @@ class HttpNegotiateAuth(httpx2.Auth):
         password: str | None = None,
         domain: str | None = None,
         service: str | None = None,
-        host: str | None = None,
+        host: (
+            str
+            | Mapping[str, str]
+            | Mapping[httpx2.URL, str]
+            | Mapping[str | httpx2.URL, str]
+            | None
+        ) = None,
         delegate: bool = False,
         mutual_authentication: bool = True,
         canonicalize_hostname: bool = False,
+        allowed_hosts: Iterable[str | httpx2.URL] | None = None,
+        include_port_in_spn: bool = False,
+        ntlm_fallback: bool = False,
     ) -> None:
         """Create a new Negotiate auth handler.
 
@@ -189,8 +352,13 @@ class HttpNegotiateAuth(httpx2.Auth):
             contains ``\\`` or ``@``.
         :param service: Kerberos service class for the remote SPN. Defaults to
             ``'HTTP'``.
-        :param host: Host name for the SPN. When omitted, each challenged
-            request computes its own SPN host from the request URI.
+        :param host: SPN host override. A ``str`` applies to every request.
+            A mapping of request host to SPN host applies per request; keys
+            may be ``str`` (``"host"`` or ``"host:port"``), :class:`httpx2.URL`,
+            or a mix of both. ``"host:port"`` keys win over plain ``"host"``
+            keys and are matched case-insensitively. Requests with no matching
+            key compute their SPN host from the request URI. When omitted, each
+            challenged request computes its own SPN host.
         :param delegate: Whether the user's credentials may be delegated to the
             server. Enable this only when the remote service is trusted to act on
             the caller's behalf.
@@ -205,17 +373,59 @@ class HttpNegotiateAuth(httpx2.Auth):
             because DNS canonicalization lets an attacker who controls DNS
             choose the SPN. Set to ``True`` only when CNAME following is
             required. **This is a breaking change from earlier versions.**
+        :param allowed_hosts: When provided, the auth flow only challenges
+            requests whose URL host matches at least one entry. Each entry may
+            be ``"*"`` (any host), ``"*.example.com"`` (wildcard subdomain),
+            ``"host"`` (exact host), ``"host:port"`` (host and port), or an
+            ``httpx2.URL``. Must not be empty.
+        :param include_port_in_spn: When ``True``, append ``:port`` to the SPN
+            host when the request port is non-standard (i.e. not the default
+            for the scheme). Has no effect when ``host=`` is an explicit string
+            or the mapping provides a match.
+        :param ntlm_fallback: When ``True``, the client falls back to NTLM if
+            the server rejects the initial Negotiate (Kerberos) token with a
+            401 that contains no Negotiate continuation. On Linux/macOS without
+            explicit credentials this also enables the pyspnego NegotiateProxy
+            (``use_negotiate``) which tries GSSAPI then Python NTLM. Requires
+            ``mutual_authentication=False``.
 
         When both ``username`` and ``password`` are provided, explicit
         credentials are used. Otherwise the current Windows logon session (SSPI)
         or the Kerberos ticket cache (GSSAPI) is used, allowing single sign-on.
         """
+        if ntlm_fallback and mutual_authentication:
+            raise ValueError(
+                "ntlm_fallback=True requires mutual_authentication=False "
+                "(NTLM cannot prove the server's identity)"
+            )
+
         if domain is None:
             domain = "."
 
         self._credentials = None
         self._service = "HTTP"
-        self._host = host
+        self._host = None
+        self._host_map = None
+        if isinstance(host, Mapping):
+            self._host_map = {}
+            for key, spn_host in host.items():
+                if not isinstance(spn_host, str):
+                    raise ValueError(
+                        "SPN host for key {!r} must be a non-empty str".format(key)
+                    )
+                spn_host = spn_host.strip()
+                if not spn_host:
+                    raise ValueError(
+                        "SPN host for key {!r} must be a non-empty str".format(key)
+                    )
+                parsed = _parse_host_key(key)
+                if parsed in self._host_map:
+                    raise ValueError(
+                        "duplicate host key after normalization: {!r}".format(key)
+                    )
+                self._host_map[parsed] = spn_host
+        else:
+            self._host = host
         self._delegate = delegate
         self._mutual_authentication = mutual_authentication
         self._canonicalize_hostname = canonicalize_hostname
@@ -227,6 +437,17 @@ class HttpNegotiateAuth(httpx2.Auth):
 
         if service is not None:
             self._service = service
+
+        if allowed_hosts is not None:
+            parsed_patterns = [_parse_allowed_pattern(p) for p in allowed_hosts]
+            if not parsed_patterns:
+                raise ValueError("allowed_hosts must not be empty")
+            self._allowed_hosts = parsed_patterns
+        else:
+            self._allowed_hosts = None
+
+        self._include_port_in_spn = include_port_in_spn
+        self._ntlm_fallback = ntlm_fallback
 
     def _get_peer_cert(self, response: httpx2.Response) -> bytes | None:
         """Return the TLS peer certificate from an ``httpx2`` response, if any.
@@ -278,14 +499,40 @@ class HttpNegotiateAuth(httpx2.Auth):
         appdata = b"tls-server-end-point:" + digest
         return spnego.channel_bindings.GssChannelBindings(application_data=appdata)
 
+    def _lookup_host_map(self, request: httpx2.Request) -> str | None:
+        """Return the mapped SPN host for this request, if any.
+
+        ``host:port`` keys take priority over ``host`` keys. A URL without an
+        explicit port uses the scheme default (80 or 443).
+
+        :param request: The outgoing request.
+        :returns: The mapped SPN host, or ``None`` when no key matches.
+        """
+        assert self._host_map is not None
+        host = _host_key(request.url.raw_host)
+        port = request.url.port
+        if port is None:
+            port = _DEFAULT_PORTS.get(request.url.scheme)
+        if port is not None:
+            mapped = self._host_map.get((host, port))
+            if mapped is not None:
+                return mapped
+        return self._host_map.get((host, None))
+
     def _resolve_hostname(self, request: httpx2.Request) -> str:
         """Return the SPN host for this request.
 
         :param request: The outgoing request.
-        :returns: The resolved SPN hostname.
+        :returns: The resolved SPN hostname, with optional ``:port`` suffix
+            when :attr:`_include_port_in_spn` is set and the port is
+            non-standard.
         """
         if self._host is not None:
             return self._host
+        if self._host_map is not None:
+            mapped = self._lookup_host_map(request)
+            if mapped is not None:
+                return mapped
         host = request.url.host
         if self._canonicalize_hostname:
             try:
@@ -296,18 +543,25 @@ class HttpNegotiateAuth(httpx2.Auth):
                 _logger.info(
                     "Skipping canonicalization of name %s due to error: %s", host, e
                 )
+        if self._include_port_in_spn:
+            port = request.url.port
+            if port is None:
+                port = _DEFAULT_PORTS.get(request.url.scheme)
+            default_port = _DEFAULT_PORTS.get(request.url.scheme)
+            if port is not None and port != default_port:
+                host = "{}:{}".format(host, port)
         return host
 
     def _make_context(
         self,
         hostname: str,
-        scheme: str,
+        scheme: _AuthScheme,
         channel_bindings: spnego.channel_bindings.GssChannelBindings | None,
     ) -> Any:
         """Create a pyspnego client context.
 
         :param hostname: The SPN hostname.
-        :param scheme: The auth scheme (``'Negotiate'`` or ``'NTLM'``).
+        :param scheme: The auth scheme.
         :param channel_bindings: Channel binding data, or ``None``.
         :returns: A pyspnego client context.
         :raises httpx2.HTTPError: If the required backend (SSPI or GSSAPI) is
@@ -317,20 +571,46 @@ class HttpNegotiateAuth(httpx2.Auth):
         if self._delegate:
             context_req |= spnego.ContextReq.delegate
 
+        force_ntlm = scheme == _AuthScheme.NTLM
+
+        username: str | None
+        password: str | None
+        options: spnego.NegotiateOptions
+        protocol: _SpnegoProtocol
+
         if self._credentials is not None:
             username, password = self._credentials
-            options = spnego.NegotiateOptions(0)
-        else:
-            username = None
-            password = None
-            if sys.platform == "win32":
-                options = spnego.NegotiateOptions.use_sspi
+            if force_ntlm:
+                if sys.platform == "win32":
+                    options = spnego.NegotiateOptions(0)
+                else:
+                    options = spnego.NegotiateOptions.use_ntlm
+                protocol = _SpnegoProtocol.NTLM
+            elif sys.platform == "win32":
+                options = spnego.NegotiateOptions(0)
+                protocol = _SpnegoProtocol.NEGOTIATE
+            elif self._ntlm_fallback:
+                options = spnego.NegotiateOptions.use_negotiate
+                protocol = _SpnegoProtocol.NEGOTIATE
             else:
-                options = spnego.NegotiateOptions.use_gssapi
-
-        protocol = scheme.lower()
-        if sys.platform != "win32" and protocol == "negotiate":
-            protocol = "kerberos"
+                options = spnego.NegotiateOptions(0)
+                protocol = _SpnegoProtocol.KERBEROS
+        elif sys.platform == "win32":
+            username = password = None
+            options = spnego.NegotiateOptions.use_sspi
+            protocol = _SpnegoProtocol.NTLM if force_ntlm else _SpnegoProtocol.NEGOTIATE
+        elif force_ntlm:
+            username = password = None
+            options = spnego.NegotiateOptions.use_ntlm
+            protocol = _SpnegoProtocol.NTLM
+        elif self._ntlm_fallback:
+            username = password = None
+            options = spnego.NegotiateOptions.use_negotiate
+            protocol = _SpnegoProtocol.NEGOTIATE
+        else:
+            username = password = None
+            options = spnego.NegotiateOptions.use_gssapi
+            protocol = _SpnegoProtocol.KERBEROS
 
         try:
             return spnego.client(
@@ -355,7 +635,7 @@ class HttpNegotiateAuth(httpx2.Auth):
     def _finalize_mutual_auth(
         self,
         response: httpx2.Response,
-        scheme: str,
+        scheme: _AuthScheme,
         ctx: Any,
     ) -> None:
         """Consume the server's final token and enforce mutual authentication.
@@ -401,7 +681,7 @@ class HttpNegotiateAuth(httpx2.Auth):
     def _retry_using_http_Negotiate_auth(
         self,
         response: httpx2.Response,
-        scheme: str,
+        scheme: _AuthScheme,
     ) -> Generator[httpx2.Request, httpx2.Response, None]:
         """Drive the challenge-response handshake for a single auth scheme.
 
@@ -442,7 +722,15 @@ class HttpNegotiateAuth(httpx2.Auth):
 
         response2 = yield request
 
-        # Multi-leg handshake (e.g. NTLM: initial → challenge → response)
+        if self._allowed_hosts is not None and not _host_allowed(
+            response2.request, self._allowed_hosts
+        ):
+            raise httpx2.HTTPError(
+                "Authentication handshake redirected to host {!r} which is not "
+                "in allowed_hosts".format(response2.request.url.host)
+            )
+
+        # Multi-leg handshake (e.g. NTLM: initial -> challenge -> response)
         rounds = 1
         while response2.status_code == 401 and not ctx.complete:
             if rounds >= _MAX_HANDSHAKE_ROUNDS:
@@ -458,6 +746,19 @@ class HttpNegotiateAuth(httpx2.Auth):
                 if val.lower().startswith(scheme.lower() + " ")
             ]
             if len(challenge_values) != 1:
+                if (
+                    self._ntlm_fallback
+                    and scheme == _AuthScheme.NEGOTIATE
+                    and any(
+                        v.lower().startswith(_AuthScheme.NTLM.lower())
+                        for v in self._www_authenticate_values(response2)
+                    )
+                ):
+                    del request.headers["Authorization"]
+                    yield from self._retry_using_http_Negotiate_auth(
+                        response2, _AuthScheme.NTLM
+                    )
+                    return
                 raise httpx2.HTTPError(
                     "Did not get exactly one {} challenge from server.".format(scheme)
                 )
@@ -479,6 +780,14 @@ class HttpNegotiateAuth(httpx2.Auth):
 
             response2 = yield request
             rounds += 1
+
+            if self._allowed_hosts is not None and not _host_allowed(
+                response2.request, self._allowed_hosts
+            ):
+                raise httpx2.HTTPError(
+                    "Authentication handshake redirected to host {!r} which is not "
+                    "in allowed_hosts".format(response2.request.url.host)
+                )
 
         # First non-401 response: finalize auth context
         if response2.status_code != 401:
@@ -506,8 +815,16 @@ class HttpNegotiateAuth(httpx2.Auth):
 
         The flow adds ``Connection: Keep-Alive`` to the outgoing request, stops
         immediately when the response is not ``401``, and tries ``Negotiate``
-        before ``NTLM`` when both are advertised.
+        before ``NTLM`` when both are advertised. When ``allowed_hosts`` is set,
+        requests whose URL does not match are passed through without
+        authentication.
         """
+        if self._allowed_hosts is not None and not _host_allowed(
+            request, self._allowed_hosts
+        ):
+            yield request
+            return
+
         request.headers["Connection"] = "Keep-Alive"
 
         response = yield request
@@ -515,12 +832,20 @@ class HttpNegotiateAuth(httpx2.Auth):
         if response.status_code != 401:
             return
 
-        for scheme in ("Negotiate", "NTLM"):
+        # If httpx2 followed a redirect, response.request reflects the final
+        # URL.  Re-check allowed_hosts so credentials are not sent to a host
+        # the caller did not authorise.
+        if self._allowed_hosts is not None and not _host_allowed(
+            response.request, self._allowed_hosts
+        ):
+            return
+
+        for scheme in (_AuthScheme.NEGOTIATE, _AuthScheme.NTLM):
             if any(
                 value.lower().startswith(scheme.lower())
                 for value in self._www_authenticate_values(response)
             ):
-                if scheme == "NTLM" and self._mutual_authentication:
+                if scheme == _AuthScheme.NTLM and self._mutual_authentication:
                     raise MutualAuthenticationError(
                         "NTLM does not support mutual authentication; "
                         "set mutual_authentication=False to allow NTLM"
