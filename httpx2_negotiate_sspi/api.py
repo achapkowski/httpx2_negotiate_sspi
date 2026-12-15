@@ -570,7 +570,10 @@ class HttpNegotiateAuth(httpx2.Auth):
         if self._credentials is not None:
             username, password = self._credentials
             if force_ntlm:
-                options = spnego.NegotiateOptions(0)
+                if sys.platform == "win32":
+                    options = spnego.NegotiateOptions(0)
+                else:
+                    options = spnego.NegotiateOptions.use_ntlm
                 protocol = _SpnegoProtocol.NTLM
             elif sys.platform == "win32":
                 options = spnego.NegotiateOptions(0)

@@ -209,13 +209,24 @@ class MakeContextNtlmFallbackTests(unittest.TestCase):
             ctx = self._run_to_context(auth, scheme="Negotiate")
         self.assertEqual(ctx.create_kwargs["options"], spnego.NegotiateOptions.use_negotiate)
 
-    def test_credentials_with_ntlm_scheme_uses_ntlm_protocol(self):
-        """Explicit credentials + NTLM scheme → protocol='ntlm' (force_ntlm path)."""
+    def test_credentials_with_ntlm_scheme_non_windows_uses_use_ntlm_option(self):
+        """Explicit credentials + NTLM scheme on Linux → options=use_ntlm (bare tokens)."""
         auth = api.HttpNegotiateAuth(
             username="user", password="pass", mutual_authentication=False
         )
         with mock.patch.object(api.sys, "platform", "linux"):
             ctx = self._run_to_context(auth, scheme="NTLM")
+        self.assertEqual(ctx.create_kwargs["options"], spnego.NegotiateOptions.use_ntlm)
+        self.assertEqual(ctx.create_kwargs["protocol"], "ntlm")
+
+    def test_credentials_with_ntlm_scheme_windows_uses_no_options(self):
+        """Explicit credentials + NTLM scheme on Windows → options=NegotiateOptions(0)."""
+        auth = api.HttpNegotiateAuth(
+            username="user", password="pass", mutual_authentication=False
+        )
+        with mock.patch.object(api.sys, "platform", "win32"):
+            ctx = self._run_to_context(auth, scheme="NTLM")
+        self.assertEqual(ctx.create_kwargs["options"], spnego.NegotiateOptions(0))
         self.assertEqual(ctx.create_kwargs["protocol"], "ntlm")
 
 
