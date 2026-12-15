@@ -110,7 +110,7 @@ jobs:
         run: |
           NTLM_PASS=$(python3 -c "import secrets; print(secrets.token_urlsafe(20))")
           echo "::add-mask::$NTLM_PASS"
-          echo "testntlm:$NTLM_PASS" > /tmp/ntlm_users.txt
+          echo ":testntlm:$NTLM_PASS" > /tmp/ntlm_users.txt
           NTLM_USER_FILE=/tmp/ntlm_users.txt python tests/integration_server.py 8083 reject-negotiate &
           sleep 1
           echo "KRB_PORT_NTLM_FALLBACK=8083" >> "$GITHUB_ENV"
