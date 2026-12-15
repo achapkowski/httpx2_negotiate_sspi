@@ -114,6 +114,7 @@ jobs:
           NTLM_USER_FILE=/tmp/ntlm_users.txt python tests/integration_server.py 8083 reject-negotiate &
           sleep 1
           echo "KRB_PORT_NTLM_FALLBACK=8083" >> "$GITHUB_ENV"
+          sudo kadmin.local -q "addprinc -pw $NTLM_PASS testntlm@TEST.LOCAL"
           echo "NTLM_TEST_USER=testntlm" >> "$GITHUB_ENV"
           echo "NTLM_TEST_PASS=$NTLM_PASS" >> "$GITHUB_ENV"
 
