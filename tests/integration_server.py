@@ -33,6 +33,8 @@ _NTLM_CONTEXTS: dict = {}
 
 
 class NegotiateHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
         pass  # silence access log
 
@@ -142,7 +144,7 @@ class NegotiateHandler(http.server.BaseHTTPRequestHandler):
             ctx = _NTLM_CONTEXTS[client_id]
             try:
                 out_token = ctx.step(in_token)
-            except spnego.exceptions.SpnegoError:
+            except Exception:
                 _NTLM_CONTEXTS.pop(client_id, None)
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", "NTLM")
