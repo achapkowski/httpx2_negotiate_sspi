@@ -709,3 +709,98 @@ class HttpWarningTest(unittest.TestCase):
                 except StopIteration:
                     pass
         self.assertTrue(any("plain http" in m.lower() for m in cm.output))
+
+
+def _negotiate_header(token: bytes) -> dict[str, str]:
+    return {"WWW-Authenticate": "Negotiate " + base64.b64encode(token).decode("ascii")}
+
+
+class RedirectedAuthResponseTests(unittest.TestCase):
+    """Tokens are read from the response to the authenticated request, not a redirect."""
+
+    def setUp(self):
+        self.patch = _make_fake_client(self)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+
+    def _redirect_chain(self, authed_request, token_on_302=None, token_on_200=None):
+        """302 (answering ``authed_request``) followed by a 200 from another host."""
+        redirect = httpx2.Response(
+            302,
+            headers={
+                "Location": "https://api.example.com/",
+                **(_negotiate_header(token_on_302) if token_on_302 else {}),
+            },
+            request=authed_request,
+        )
+        final = httpx2.Response(
+            200,
+            headers=_negotiate_header(token_on_200) if token_on_200 else {},
+            request=httpx2.Request("GET", "https://api.example.com/"),
+            history=[redirect],
+        )
+        return final
+
+    def test_token_on_redirect_target_is_ignored(self):
+        """A token on a response from the redirect target does not count."""
+        auth = api.HttpNegotiateAuth(host="server.example.com")
+        flow = auth.auth_flow(httpx2.Request("GET", "https://sso.example.com/"))
+        first = next(flow)
+        retry = flow.send(_make_401(first))
+        with self.assertRaises(api.MutualAuthenticationError):
+            flow.send(self._redirect_chain(retry, token_on_200=b"good"))
+
+    def test_multi_leg_uses_last_response_to_same_request(self):
+        """Earlier legs re-send the same request; the last answer to it counts."""
+        auth = api.HttpNegotiateAuth(host="server.example.com")
+        flow = auth.auth_flow(httpx2.Request("GET", "https://sso.example.com/"))
+        first = next(flow)
+        initial_401 = _make_401(first)
+        retry = flow.send(initial_401)
+        challenge = httpx2.Response(
+            401,
+            headers=_negotiate_header(b"challenge"),
+            request=retry,
+            history=[initial_401],
+        )
+        second_retry = flow.send(challenge)
+        self.assertIs(second_retry, retry)
+        final = self._redirect_chain(second_retry, token_on_302=b"good")
+        final.history = [initial_401, challenge, *final.history]
+        with self.assertRaises(StopIteration):
+            flow.send(final)
+        self.assertEqual(self.contexts[0].calls, [None, b"challenge", b"good"])
+
+    def test_client_follow_redirects_through_sso_host(self):
+        """End to end: API → SSO host (Negotiate) → back to the API."""
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            if request.url.host == "api.example.com":
+                if request.url.params.get("ticket") == "ok":
+                    return httpx2.Response(200, text="data")
+                return httpx2.Response(
+                    302, headers={"Location": "https://sso.example.com/login"}
+                )
+            if "Authorization" not in request.headers:
+                return httpx2.Response(401, headers={"WWW-Authenticate": "Negotiate"})
+            return httpx2.Response(
+                302,
+                headers={
+                    "Location": "https://api.example.com/data?ticket=ok",
+                    **_negotiate_header(b"good"),
+                },
+            )
+
+        with httpx2.Client(
+            auth=api.HttpNegotiateAuth(),
+            transport=httpx2.MockTransport(handler),
+            follow_redirects=True,
+        ) as client:
+            response = client.get("https://api.example.com/data")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text, "data")
+        self.assertEqual(self.contexts[0].create_kwargs["hostname"], "sso.example.com")
+        self.assertTrue(self.contexts[0].complete)

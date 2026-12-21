@@ -632,6 +632,26 @@ class HttpNegotiateAuth(httpx2.Auth):
                 "SPNEGO backend unavailable: {} ({})".format(e, hint)
             ) from e
 
+    @staticmethod
+    def _response_to(
+        request: httpx2.Request, response: httpx2.Response
+    ) -> httpx2.Response:
+        """Return the response to ``request`` itself, not to a redirect.
+
+        If ``httpx2`` followed a redirect, ``response`` is the end of the
+        chain, and the one carrying the server's auth token is in
+        ``response.history``.
+
+        :param request: The request yielded by the auth flow.
+        :param response: The response ``httpx2`` sent back into the flow.
+        :returns: The response to ``request``, or ``response`` if none is found.
+        """
+        # Handshake legs reuse the request object, so take the latest match
+        return next(
+            (r for r in reversed([*response.history, response]) if r.request is request),
+            response,
+        )
+
     def _finalize_mutual_auth(
         self,
         response: httpx2.Response,
@@ -729,6 +749,7 @@ class HttpNegotiateAuth(httpx2.Auth):
                 "Authentication handshake redirected to host {!r} which is not "
                 "in allowed_hosts".format(response2.request.url.host)
             )
+        response2 = self._response_to(request, response2)
 
         # Multi-leg handshake (e.g. NTLM: initial -> challenge -> response)
         rounds = 1
@@ -788,6 +809,7 @@ class HttpNegotiateAuth(httpx2.Auth):
                     "Authentication handshake redirected to host {!r} which is not "
                     "in allowed_hosts".format(response2.request.url.host)
                 )
+            response2 = self._response_to(request, response2)
 
         # First non-401 response: finalize auth context
         if response2.status_code != 401:
