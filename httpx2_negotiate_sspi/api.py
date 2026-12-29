@@ -479,6 +479,15 @@ class HttpNegotiateAuth(httpx2.Auth):
             values.extend(part.strip() for part in value.split(","))
         return values
 
+    def _auth_tokens(self, response: httpx2.Response, scheme: _AuthScheme) -> list[str]:
+        """Return the base64 tokens the server sent for ``scheme``."""
+        prefix = scheme.lower() + " "
+        return [
+            value[len(prefix) :].strip()
+            for value in self._www_authenticate_values(response)
+            if value.lower().startswith(prefix)
+        ]
+
     def _get_channel_bindings(
         self, response: httpx2.Response
     ) -> spnego.channel_bindings.GssChannelBindings | None:
@@ -632,6 +641,28 @@ class HttpNegotiateAuth(httpx2.Auth):
                 "SPNEGO backend unavailable: {} ({})".format(e, hint)
             ) from e
 
+    def _response_to(
+        self, request: httpx2.Request, response: httpx2.Response, scheme: _AuthScheme
+    ) -> httpx2.Response:
+        """Return the response with the server's auth token, even after redirects.
+
+        :param request: The request yielded by the auth flow.
+        :param response: The response ``httpx2`` sent back into the flow.
+        :param scheme: The authentication scheme in use.
+        :returns: The latest authenticated response that is a ``401`` or has a
+            token for ``scheme``, else the response to ``request`` itself.
+        """
+        authorization = request.headers["Authorization"]
+        for r in reversed([*response.history, response]):
+            # Handshake legs reuse the request object: stop at the latest one.
+            # Other hosts' challenges are not part of this handshake.
+            if r.request is request or (
+                r.request.headers.get("Authorization") == authorization
+                and (r.status_code == 401 or self._auth_tokens(r, scheme))
+            ):
+                return r
+        return response
+
     def _finalize_mutual_auth(
         self,
         response: httpx2.Response,
@@ -729,6 +760,7 @@ class HttpNegotiateAuth(httpx2.Auth):
                 "Authentication handshake redirected to host {!r} which is not "
                 "in allowed_hosts".format(response2.request.url.host)
             )
+        response2 = self._response_to(request, response2, scheme)
 
         # Multi-leg handshake (e.g. NTLM: initial -> challenge -> response)
         rounds = 1
@@ -740,11 +772,7 @@ class HttpNegotiateAuth(httpx2.Auth):
                     )
                 )
 
-            challenge_values = [
-                val[len(scheme) + 1 :]
-                for val in self._www_authenticate_values(response2)
-                if val.lower().startswith(scheme.lower() + " ")
-            ]
+            challenge_values = self._auth_tokens(response2, scheme)
             if len(challenge_values) != 1:
                 if (
                     self._ntlm_fallback
@@ -788,6 +816,7 @@ class HttpNegotiateAuth(httpx2.Auth):
                     "Authentication handshake redirected to host {!r} which is not "
                     "in allowed_hosts".format(response2.request.url.host)
                 )
+            response2 = self._response_to(request, response2, scheme)
 
         # First non-401 response: finalize auth context
         if response2.status_code != 401:
